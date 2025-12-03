@@ -2,7 +2,7 @@ module KarmaBrief where
 
 import System.Random
 import Data.List
---import Control.Monad.State
+import Control.Monad.State
 import Data.Ord
 import Data.Bool (Bool(True, False))
 
@@ -150,12 +150,21 @@ basicStrategy = do
   currentState <- get
   let currentPlayer = players currentState !! currentIx currentState
   let currentHand = hand currentPlayer
+  let currentDrawPile = drawPile currentState
+  let currentFaceUp = faceUp currentPlayer
 
-  if null currentHand || null (validPlays currentHand) then
-    return ()
-    else do
-  -- If player has hand cards, they should pick the lowest legal card
-  -- If the players hand is empty, the draw pile is empty and they have face up cards, they should choose the lowest one
+  let topCard = last currentDrawPile
+
+  if null currentHand || null (validPlays topCard currentHand) then
+    if null currentDrawPile && null currentHand && not null currentFaceUp then do
+      let maybeCard = findLowestCardInDeck currentFaceUp
+      case maybeCard of
+        Just card -> return [maybeCard]
+        Nothing -> return []
+    else
+      return []
+  else return [findLowestCardInDeck (validPlays topCard currentHand)]
+
 
 applyStrategy :: State GameState ()
 
@@ -163,26 +172,23 @@ gameLoop :: State GameState String
 
 chooseStartingPlayer :: State GameState ()
 
--- Search the deck of each player for a 3
--- If only one player has a 3, they are the starting player 
--- If multiple players hold a 3, randomly choose a player among them
--- If no-one holds a 3, repeat this process for 4,5,6,etc until a player is chosen
-
 chooseStartingPlayer = do
   currentState <- get
   let playersList = players currentState
   let possibleStartingPlayers = findLowestPlayers playersList
 
-  -- Helper functions written, need to decide which of the players to select
-  put currentState {currentIx = chosenPlayerIndex}
-
-
-
-
-
-
-
-
+  if length possibleStartingPlayers == 1 then do
+    let chosenPlayer = head possibleStartingPlayers
+    chosenPlayerIndex <- positionInPlayers chosenPlayer
+    case chosenPlayerIndex of
+      Just idx -> put currentState {currentIx = idx}
+      Nothing -> return ()
+  else do
+    chosenPlayer <- chooseRandomPlayer possibleStartingPlayers
+    chosenPlayerIndex <- positionInPlayers chosenPlayer
+    case chosenPlayerIndex of
+        Just idx -> put currentState {currentIx = idx}
+        Nothing -> return ()
 
 --------------------------------------------------------------------------------
 -- Step 3 
@@ -209,6 +215,7 @@ playTournament :: Int -> IO [(String, Int)]
 -- Helper Functions
 --------------------------------------------------------------------------------
 
+-- Finds the lowest rank card over multiple decks
 findLowestCardInDecks :: [Deck] -> Maybe Card
 
 findLowestCardInDecks [] = Nothing
@@ -220,17 +227,14 @@ findLowestCardInDecks (deck:rest)
     where
         lowestCard = findLowestCardInDecks rest
 
+-- Finds the lowest ranked card in a deck
 findLowestCardInDeck :: Deck -> Maybe Card
 
-findLowestCardInDeck [] = Nothing
-findLowestCardInDeck [card] = Just card
+findLowestCardInDeck deck =
+  let filteredDeck = filter (\c -> rank >= R3) deck
+  in if null filteredDeck then Nothing else Just (minimum filteredDeck)
 
-findLowestCardInDeck (card:rest)
-  | Just card < lowestCard = Just card
-  | otherwise = lowestCard
-  where
-    lowestCard = findLowestCardInDeck rest
-
+-- Returns the hands of a list of players
 getPlayerHands :: [Player] -> [Deck]
 
 getPlayerHands [] = []
@@ -238,7 +242,7 @@ getPlayerHands [player] = [hand player]
 
 getPlayerHands (player:rest) = hand player : getPlayerHands rest
 
-
+-- Returns a subset of a list of players, containing the players that hold the lowest ranked card across all hands
 findLowestPlayers :: [Player] -> [Player]
 
 findLowestPlayers [] = []
@@ -252,11 +256,23 @@ findLowestPlayers (player:rest) = let
             player : findLowestPlayers rest
         else
             findLowestPlayers rest
-  
-convertDeckToRanks :: Deck -> [Rank]
 
-convertDeckToRanks [] = []
-convertDeckToRanks [card] = [rank card]
+positionInPlayers :: Player -> State GameState (Maybe Int)
 
-convertDeckToRanks (card:xs) =
-  [rank card] : convertDeckToRanks xs
+positionInPlayers player = do
+  currentState <- get
+  return $ findIndex (== player) (players currentState)
+
+chooseRandomPlayer :: [Player] -> State GameState Player
+
+chooseRandomPlayer players = do
+  currentState <- get
+
+  let gen = rng currentState
+  let (index, newGen) = randomR (0, length players - 1) gen
+  let chosenPlayer = players !! index
+
+  put currentState {rng = newGen}
+
+  return chosenPlayer
+
