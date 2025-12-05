@@ -95,13 +95,10 @@ giveWastePileTo selectedPlayer = do
   let cardsToGive = discardPile currentState
   let currentListOfPlayers = players currentState
 
-  let (xs, y:ys) = splitAt (currentIx currentState) currentListOfPlayers
-
   let updatedPlayer = selectedPlayer {hand = hand selectedPlayer ++ cardsToGive}
+  replacePlayer updatedPlayer
 
-  let newPlayerList = xs ++ ([updatedPlayer] ++ tail ys)
-
-  put currentState {discardPile = [Nothing], players = newPlayerList}
+  put currentState {discardPile = [Nothing]}
 
 replenishCards :: Player -> State GameState ()
 
@@ -118,11 +115,9 @@ replenishCards selectedPlayer = do
 
       let currentListOfPlayers = players currentState
 
-      let (xs, y:ys) = splitAt (currentIx currentState) currentListOfPlayers
       let updatedPlayer = selectedPlayer {hand = hand selectedPlayer ++ [nextCard]}
-      let newPlayerList = xs ++ (updatedPlayer : ys)
-
-      put currentState {drawPile = newDrawPile, players = newPlayerList}
+      replacePlayer updatedPlayer
+      put currentState {drawPile = newDrawPile}
 
       replenishCards updatedPlayer
 
@@ -157,16 +152,71 @@ basicStrategy = do
 
   if null currentHand || null (validPlays topCard currentHand) then
     if null currentDrawPile && null currentHand && not null currentFaceUp then do
-      let maybeCard = findLowestCardInDeck currentFaceUp
+      -- Card is taken from face-up cards
+      let maybeCard = findLowestCardInDeck (validPlays topCard currentFaceUp)
       case maybeCard of
-        Just card -> return [maybeCard]
+        Just card -> do
+          let newFaceUp = filter (/= card) currentFaceUp
+          let updatedPlayer = currentPlayer {faceUp = newFaceUp}
+          replacePlayer updatedPlayer
+          return [card]
         Nothing -> return []
     else
       return []
-  else return [findLowestCardInDeck (validPlays topCard currentHand)]
+  else do
+    -- Card is taken from hand
+    let maybeCard = findLowestCardInDeck (validPlays topCard currentHand)
+    case maybeCard of
+        Just card -> do
+          let newHand = filter (/= card) currentHand
+          let updatedPlayer = currentPlayer {hand = newHand}
+          replacePlayer updatedPlayer
+          return [card]
+        Nothing -> return []
 
 
 applyStrategy :: State GameState ()
+
+applyStrategy = do
+  currentState <- get
+  let currentPlayerIndex = currentIx currentState
+  let playersList = players currentState
+  let currentPlayer = playerList !! currentPlayerIndex
+  let currentDiscard = discardPile currentState
+  let topCard = last currentDiscard
+
+  cardsToPlay <- basicStrategy
+
+  -- Turn action
+  if not (null cardsToPlay)
+  then do
+      let newDiscard = discardPile ++ cardsToPlay
+      put (currentState { discardPile = newDiscard })
+
+  else if null (hand currentPlayer) && null (faceUp currentPlayer)
+  then do
+      chosenFaceDown <- chooseFaceDownCard currentPlayer
+      if legalPlay (Just topCard) chosenFaceDown
+      then do
+          let newDiscard = discardPile ++ [chosenFaceDown]
+          put (currentState { discardPile = newDiscard })
+      else do
+          let newDiscard = discardPile ++ [chosenFaceDown]
+          put (currentState { discardPile = newDiscard })
+          giveWastePileTo currentPlayer
+  else
+      giveWastePileTo currentPlayer
+
+
+    
+  -- End of turn actions
+
+  -- Possibly replenish cards
+  replenishCards currentPlayer
+
+
+  -- If the player has no cards to play, face-down play is handled here?
+
 
 gameLoop :: State GameState String
 
@@ -275,4 +325,29 @@ chooseRandomPlayer players = do
   put currentState {rng = newGen}
 
   return chosenPlayer
+
+replacePlayer :: Player -> State GameState ()
+
+replacePlayer newPlayer = do
+  currentState <- get
+  let playerIndex = currentIx currentState
+  let playerList = players currentState
+
+  let (xs, y:ys) = splitAt playerIndex playerList
+  let newPlayerList = xs ++ (newPlayer : ys)
+
+  put currentState {players = newPlayerList}
+
+chooseFaceDownCard :: Player -> State GameState Card
+
+chooseFaceDownCard player = do
+  currentState <- get
+  let gen = rng currentState
+  let (cardIndex, newGen) = randomR (0, length (faceDown player) - 1) gen
+  let chosenCard = (faceDown player) !! cardIndex
+
+  put currentState {rng = newGen}
+  return chosenCard
+
+
 
