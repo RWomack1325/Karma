@@ -192,6 +192,15 @@ applyStrategy = do
   then do
       let newDiscard = discardPile ++ cardsToPlay
       put (currentState { discardPile = newDiscard })
+      if rank (last newDiscard) == R10 then
+        put (currentState {discardPile = []})
+      else
+        return ()
+      has4OAK <- checkFor4OAK
+      if has4OAK then
+        put (currentState { discardPile = []})
+      else
+        return ()
 
   else if null (hand currentPlayer) && null (faceUp currentPlayer)
   then do
@@ -203,19 +212,24 @@ applyStrategy = do
       else do
           let newDiscard = discardPile ++ [chosenFaceDown]
           put (currentState { discardPile = newDiscard })
-          giveWastePileTo currentPlayer
+          if rank (last newDiscard) == R10 then
+            put (currentState {discardPile = []})
+          else
+            return ()
+          has4OAK <- checkFor4OAK
+          if has4OAK then
+            put (currentState { discardPile = []})
+          else
+            giveWastePileTo currentPlayer
   else
       giveWastePileTo currentPlayer
-
-
-    
-  -- End of turn actions
 
   -- Possibly replenish cards
   replenishCards currentPlayer
 
+  -- Burn discard on 10s
 
-  -- If the player has no cards to play, face-down play is handled here?
+  -- Move to next player
 
 
 gameLoop :: State GameState String
@@ -349,5 +363,22 @@ chooseFaceDownCard player = do
   put currentState {rng = newGen}
   return chosenCard
 
+-- Check that the top of the discard is 4 of a kind
+checkFor4OAK :: State GameState Bool
+
+checkFor4OAK = do
+  currentState <- get
+  let currentDiscard = discardPile currentState
+  let topCards = take 4 (reverse currentDiscard)
+  let topCard = head topCards
+  let filteredList = filter (== topCard) topCards
+
+  if length filteredList == 4 then
+    return True
+  else
+    return False
 
 
+
+
+-- Burn the discard
