@@ -181,7 +181,7 @@ applyStrategy = do
   currentState <- get
   let currentPlayerIndex = currentIx currentState
   let playersList = players currentState
-  let currentPlayer = playerList !! currentPlayerIndex
+  let currentPlayer = playersList !! currentPlayerIndex
   let currentDiscard = discardPile currentState
   let topCard = last currentDiscard
 
@@ -190,15 +190,11 @@ applyStrategy = do
   -- Turn action
   if not (null cardsToPlay)
   then do
-      let newDiscard = discardPile ++ cardsToPlay
-      put (currentState { discardPile = newDiscard })
-      if rank (last newDiscard) == R10 then
-        put (currentState {discardPile = []})
-      else
-        return ()
+      let newDiscard = currentDiscard ++ cardsToPlay
+      modify (\s -> s { discardPile = newDiscard })
       has4OAK <- checkFor4OAK
-      if has4OAK then
-        put (currentState { discardPile = []})
+      if rank (last newDiscard) == R10 || has4OAK then
+        modify (\s -> s { discardPile = [], burnedPiles = burnedPiles s ++ [newDiscard] })
       else
         return ()
 
@@ -207,18 +203,14 @@ applyStrategy = do
       chosenFaceDown <- chooseFaceDownCard currentPlayer
       if legalPlay (Just topCard) chosenFaceDown
       then do
-          let newDiscard = discardPile ++ [chosenFaceDown]
-          put (currentState { discardPile = newDiscard })
+          let newDiscard = currentDiscard ++ [chosenFaceDown]
+          modify (\s -> s { discardPile = newDiscard })
       else do
-          let newDiscard = discardPile ++ [chosenFaceDown]
-          put (currentState { discardPile = newDiscard })
-          if rank (last newDiscard) == R10 then
-            put (currentState {discardPile = []})
-          else
-            return ()
+          let newDiscard = currentDiscard ++ [chosenFaceDown]
+          modify (\s -> s { discardPile = newDiscard })
           has4OAK <- checkFor4OAK
-          if has4OAK then
-            put (currentState { discardPile = []})
+          if rank (last newDiscard) == R10 || has4OAK then
+            modify (\s -> s { discardPile = [], burnedPiles = burnedPiles s ++ [newDiscard]  })
           else
             giveWastePileTo currentPlayer
   else
@@ -227,9 +219,15 @@ applyStrategy = do
   -- Possibly replenish cards
   replenishCards currentPlayer
 
-  -- Burn discard on 10s
-
   -- Move to next player
+  let nextPlayerIndex =
+        if currentPlayerIndex == length playersList - 1
+        then 0
+        else currentPlayerIndex + 1
+  modify (\s -> s { currentIx = nextPlayerIndex })
+
+
+
 
 
 gameLoop :: State GameState String
