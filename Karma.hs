@@ -208,11 +208,7 @@ applyStrategy = do
       else do
           let newDiscard = currentDiscard ++ [chosenFaceDown]
           modify (\s -> s { discardPile = newDiscard })
-          has4OAK <- checkFor4OAK
-          if rank (last newDiscard) == R10 || has4OAK then
-            modify (\s -> s { discardPile = [], burnedPiles = burnedPiles s ++ [newDiscard]  })
-          else
-            giveWastePileTo currentPlayer
+          giveWastePileTo currentPlayer
   else
       giveWastePileTo currentPlayer
 
