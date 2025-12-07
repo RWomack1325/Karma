@@ -20,6 +20,9 @@ data Card = Card { rank :: Rank, suit :: Suit }
 type Deck = [Card]
 type Pile = [Card]
 
+fullDeck :: Deck
+fullDeck = [Card r s | r <- [R2 .. RA], s <- [Clubs .. Spades]]
+
 -- Players
 type PlayerId   = Int
 type PlayerName = String
@@ -212,8 +215,16 @@ applyStrategy = do
   else
       giveWastePileTo currentPlayer
 
-  -- Possibly replenish cards
-  replenishCards currentPlayer
+  
+
+  if null (hand currentPlayer) && null (faceUp currentPlayer) && null (faceDown currentPlayer) then
+    modify (\s -> s { finishedOrder = finishedOrder s ++ [pId currentPlayer], players = filter (/= currentPlayer) (playerList s)})
+  else
+    replenishCards currentPlayer
+
+  -- Check if player has finished
+  -- Player finishes after playing their final card legally from any zone
+  -- Probably need a helper function to see if they have cards left
 
   -- Move to next player
   let nextPlayerIndex =
@@ -222,11 +233,8 @@ applyStrategy = do
         else currentPlayerIndex + 1
   modify (\s -> s { currentIx = nextPlayerIndex })
 
-
-
-
-
 gameLoop :: State GameState String
+
 
 chooseStartingPlayer :: State GameState ()
 
@@ -336,6 +344,7 @@ chooseRandomPlayer players = do
 
 replacePlayer :: Player -> State GameState ()
 
+-- Accepts the new player as a parameter
 replacePlayer newPlayer = do
   currentState <- get
   let playerIndex = currentIx currentState
@@ -345,6 +354,45 @@ replacePlayer newPlayer = do
   let newPlayerList = xs ++ (newPlayer : ys)
 
   put currentState {players = newPlayerList}
+
+distributeCards :: Deck -> State GameState ()
+
+-- May swap distribution order to make more sense, i.e faceDown first
+-- Also, more typical distribution, as in give one card to one player, then the next, etc
+-- This will work fine for now
+
+distributeCards cardsToDistribute  = do
+  currentState <- get
+  let nextCard = last cardsToDistribute
+  let restOfCards = init cardsToDistribute
+  let currentPlayer = players currentState !! currentIx currentState
+
+  -- Add cards to hand
+  if length (hand currentPlayer) < 3 then do
+    let newHand = hand currentPlayer ++ [nextCard]
+    let newPlayer = currentPlayer {hand = newHand}
+    replacePlayer newPlayer
+  else
+    -- Add cards to face up
+    if length (faceUp currentPlayer) < 3 then do
+      let newFaceUp = faceUp currentPlayer ++ [nextCard]
+      let newPlayer = currentPlayer {faceUp = newFaceUp}
+      replacePlayer newPlayer
+    else
+      -- Add cards to face down
+      if length (faceDown currentPlayer) < 3 then do
+        let newFaceDown = faceDown currentPlayer ++ [nextCard]
+        let newPlayer = currentPlayer {faceDown = newFaceDown}
+        replacePlayer newPlayer
+      else
+        -- If there are more players to distribute to, carry on
+        if currentIx currentState < length (players currentState) - 1 then
+          modify (\s -> s { currentIx = currentIx s + 1 })
+          distributeCards restOfCards
+        else
+          -- Reset current index after distribution to all players
+          modify (\s -> s { currentIx = 0 })
+  
 
 chooseFaceDownCard :: Player -> State GameState Card
 
@@ -373,6 +421,44 @@ checkFor4OAK = do
     return False
 
 
+playOneGame :: IO ()
+
+playOneGame = do
+  gen <- getStdGen
+
+  let initialState = GameState {
+    players = [],
+    currentIx = 0,
+    drawPile = [],
+    discardPile = [],
+    burnedPiles = [],
+    rng = gen,
+    finishedOrder = []
+  }
+
+  let (result, finalState) = runState (buildInitialState >> gameLoop) initialState
+
+  putStrLn result
 
 
--- Burn the discard
+
+buildInitialState :: State GameState ()
+
+buildInitialState = do
+  -- For three players
+  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = []}
+  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = []}
+  let player3 = Player {pId = 3, pName = "Cassidy", hand = [], faceUp = [], faceDown = []}
+
+  -- Creating the players list
+  modify (\s -> s {players = [player1, player2, player3]})
+
+  -- Creating the deck
+  let playDeck = shuffleDeck fullDeck
+  modify (\s -> s {drawPile = playDeck})
+
+  -- Dealing cards
+  cardsToDeal <- dealCards
+  distributeCards cardsToDeal
+
+  chooseStartingPlayer
