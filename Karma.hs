@@ -492,11 +492,12 @@ buildInitialState = do
   modify (\s -> s {players = [player1, player2, player3]})
 
   -- Creating the deck
-  let playDeck = shuffleDeck fullDeck
+  gen <- getStdGen
+  let playDeck = shuffleDeck gen fullDeck
   modify (\s -> s {drawPile = playDeck})
 
   -- Dealing cards
-  cardsToDeal <- dealCards
+  cardsToDeal <- dealCards 3
   distributeCards cardsToDeal
 
   chooseStartingPlayer
@@ -508,7 +509,7 @@ noMoreCards player
   | null (hand player) && null (faceUp player) && null (faceDown player) = True
   | otherwise = False
 
-discardFaceUp :: Player -> State GameState Deck
+discardFaceUp :: Player -> State GameState ()
 
 discardFaceUp player = do
   currentState <- get
