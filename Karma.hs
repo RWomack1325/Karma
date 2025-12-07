@@ -148,6 +148,7 @@ basicStrategy = do
   currentState <- get
   let currentPlayer = players currentState !! currentIx currentState
   let currentHand = hand currentPlayer
+  let currentDrawPile = drawPile currentState
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
@@ -266,7 +267,7 @@ gameLoop = do
     let Just winningPlayer = find (\p -> pId p == winningPlayerId) (players currentState)
     let Just losingPlayer  = find (\p -> pId p == losingPlayerId) (players currentState)
     let winningPlayerName = pName winningPlayer
-    let losingPlayerName  = pName losingPlayer  
+    let losingPlayerName  = pName losingPlayer
 
     return ("First winner: " ++ winningPlayerName ++ ", Biggest loser: " ++ losingPlayerName)
   else do
@@ -300,6 +301,58 @@ chooseStartingPlayer = do
 -- Step 3 
 --------------------------------------------------------------------------------
 basicStrategySets:: State GameState Deck
+
+basicStrategySets = do
+  currentState <- get
+  let currentPlayer = players currentState !! currentIx currentState
+  let currentHand = hand currentPlayer
+  let currentDrawPile = drawPile currentState
+  let currentDiscard = discardPile currentState
+  let currentFaceUp = faceUp currentPlayer
+
+  let topCard = last currentDiscard
+
+  -- If no hand cards
+  if null currentHand then
+    -- If there is no draw cards and you have no hand cards, you can play face up cards
+    if null currentDrawPile && null currentHand && not null currentFaceUp then do
+
+      -- Card(s) is/are taken from face-up cards
+      let cardsToPlay = findFaceUpSets currentFaceUp
+
+      -- If there is no set (only one card returned), we should instead just pick the lowest ranked card (basicStrategy)
+      if length cardsToPlay == 1 then do
+        let maybeCard = findLowestCardInDeck (validPlays topCard currentFaceUp)
+        case maybeCard of
+          -- If there is a valid card, return it
+          Just card -> do
+            let newFaceUp = filter (/= card) currentFaceUp
+            let updatedPlayer = currentPlayer {faceUp = newFaceUp}
+            replacePlayer updatedPlayer
+            return [card]
+          Nothing -> return []
+      else do
+        return cardsToPlay
+    else
+      return []
+  else do
+    -- Card(s) is/are taken from hand
+    let cardsToPlay = findLargestSet currentHand
+
+    if length cardsToPlay == 1 then do
+      let maybeCard = findLowestCardInDeck (validPlays topCard currentHand)
+      case maybeCard of
+        -- If there is a valid card, return it
+        Just card -> do
+          let newHand = filter (/= card) currentHand
+          let updatedPlayer = currentPlayer {hand = newHand}
+          replacePlayer updatedPlayer
+          return [card]
+        Nothing -> return []
+    else do
+      return cardsToPlay
+
+
 
 gameLoopWithHistory :: State GameState String
 
@@ -440,7 +493,7 @@ chooseFaceDownCard player = do
   currentState <- get
   let gen = rng currentState
   let (cardIndex, newGen) = randomR (0, length (faceDown player) - 1) gen
-  let chosenCard = (faceDown player) !! cardIndex
+  let chosenCard = faceDown player !! cardIndex
 
   put currentState {rng = newGen}
   return chosenCard
@@ -514,21 +567,57 @@ discardFaceUp :: Player -> State GameState ()
 discardFaceUp player = do
   currentState <- get
   let faceUpCards = faceUp player
-  let cardsToDiscard = findEqualFaceUpCards faceUpCards
+  let cardsToDiscard = findFaceUpSets faceUpCards
 
   modify (\s -> s {discardPile = discardPile currentState ++ cardsToDiscard})
 
-findEqualFaceUpCards :: Deck -> Deck
+findFaceUpSets :: Deck -> Deck
 
-findEqualFaceUpCards [] = []
-findEqualFaceUpCards [card] = [card]
+findFaceUpSets [] = []
+findFaceUpSets [card] = [card]
 
-findEqualFaceUpCards (card:rest)
+findFaceUpSets (card:rest)
   | length (filter (== card) fullList) > 1 = filter (== card) fullList
   | otherwise =
-    if null (findEqualFaceUpCards rest) then
+    if null (findFaceUpSets rest) then
       [card]
     else
-      findEqualFaceUpCards rest
+      findFaceUpSets rest
   where
     fullList = card : rest
+
+findLargestSet :: Deck -> Deck
+
+findLargestSet [] = []
+findLargestSet [card] = [card]
+
+findLargestSet (card:deck)
+  | countCard card fullDeck > length maxCount = filter (== card) fullDeck
+  | otherwise = maxCount
+
+  where
+    fullDeck = card : deck
+    maxCount = findLargestSet deck
+
+countCard :: Card -> Deck -> Int
+countCard _ [] = 0
+countCard card deck = length (filter (== card) deck)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  -- TODO: 8s must be transparent
+  -- 7s must cause the lower or equal to rule
