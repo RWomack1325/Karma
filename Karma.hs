@@ -4,8 +4,6 @@ import System.Random
 import Data.List
 import Control.Monad.State
 import Data.Ord
-import Data.Bool (Bool(True, False))
-
 
 -- Cards
 data Suit = Clubs | Diamonds | Hearts | Spades
@@ -34,6 +32,7 @@ data Player = Player
   , faceUp    :: [Card]
   , faceDown  :: [Card]
   , finished :: Bool
+  , strategy :: Int -- 0: Basic, 1: Sets, 2: Advanced
   }
 
 -- Game state 
@@ -45,6 +44,8 @@ data GameState = GameState
   , burnedPiles   :: [Pile]
   , rng           :: StdGen      -- random number generator
   , finishedOrder :: [PlayerId]
+  , turnNumber :: Int
+  , wasPileBurned :: Bool
   } deriving (Show)
 
 
@@ -123,7 +124,6 @@ replenishCards selectedPlayer = do
       put currentState {drawPile = newDrawPile}
 
       replenishCards updatedPlayer
-
 
 
 shuffleDeck :: StdGen -> Deck -> Deck
@@ -251,8 +251,9 @@ applyStrategy = do
         else currentPlayerIndex + 1
   modify (\s -> s { currentIx = nextPlayerIndex })
 
-gameLoop :: State GameState String
+  modify (\s -> s { turnNumber = turnNumber s + 1 })
 
+gameLoop :: State GameState String
 gameLoop = do
   currentState <- get
   let numOfPlayers = length (players currentState)
@@ -261,21 +262,25 @@ gameLoop = do
   if length (finishedOrder currentState) == numOfPlayers - 1 then do
     -- Player who got out first
     let winningPlayerId = head (finishedOrder currentState)
-    let losingPlayerId = last (finishedOrder currentState)
+    let otherPlayerIds = tail (finishedOrder currentState)
 
     --Get the players names, output the input string
     let Just winningPlayer = find (\p -> pId p == winningPlayerId) (players currentState)
-    let Just losingPlayer  = find (\p -> pId p == losingPlayerId) (players currentState)
     let winningPlayerName = pName winningPlayer
-    let losingPlayerName  = pName losingPlayer
 
-    return ("First winner: " ++ winningPlayerName ++ ", Biggest loser: " ++ losingPlayerName)
+    losingPlayerName <- findLosingPlayerName (players currentState)
+
+    otherPlayerNames <- makeFinishingMessage otherPlayerIds
+
+    -- Print the positions of other players
+  
+    let newMessage = "First winner: " ++ winningPlayerName ++ ", followed by, in this order: " ++ otherPlayerNames ++ " The loser is: " ++ losingPlayerName ++ "\n"
+
+    return newMessage
   else do
     -- Start the next turn
     applyStrategy
     gameLoop
-
-
 
 chooseStartingPlayer :: State GameState ()
 
@@ -353,10 +358,115 @@ basicStrategySets = do
       return cardsToPlay
 
 
-
 gameLoopWithHistory :: State GameState String
 
+-- Why the discard pile was burned
+
+gameLoopWithHistory = do
+
+  currentState <- get
+  let numOfPlayers = length (players currentState)
+  let isFirstTurn = turnNumber currentState == 1
+
+  --Printing the starting player
+  let startMessage =
+        if isFirstTurn
+        then "The starting player will be " ++ pName (players currentState !! currentIx currentState) ++ "\n"
+        else ""
+
+  firstTurnMessage <- if isFirstTurn
+        then do
+          let strat = strategy (players currentState !! currentIx currentState)
+          -- Basic Strategy
+          if strat == 0
+          then do
+            cardToPlay <- basicStrategyNoState
+            return $ "The starting player will play: " ++ show cardToPlay
+
+          -- Basic Strategy Sets
+          else if strat == 1
+            then do
+              cardsToPlay <- basicStrategySetsNoState
+              return $ "The starting player will play: " ++ show cardsToPlay
+          
+          -- Advanced strategy (Not yet implemented)
+            else
+              ""
+        else ""
+
+  --Finishing the game
+  if length (finishedOrder currentState) == numOfPlayers - 1 then do
+
+    -- Player who got out first
+    let winningPlayerId = head (finishedOrder currentState)
+    let otherPlayerIds = tail (finishedOrder currentState)
+
+    --Get the players names, output the input string
+    let Just winningPlayer = find (\p -> pId p == winningPlayerId) (players currentState)
+    let winningPlayerName = pName winningPlayer
+
+    losingPlayerName <- findLosingPlayerName (players currentState)
+
+    otherPlayerNames <- makeFinishingMessage otherPlayerIds
+
+    -- Print the positions of other players
+
+    let newMessage = "First winner: " ++ winningPlayerName ++ ", followed by, in this order: " ++ otherPlayerNames ++ " The loser is: " ++ losingPlayerName ++ "\n"
+
+    return (startMessage ++ newMessage)
+  else do
+    -- Start the next turn
+
+    -- Index of about to play player
+    let aboutToPlayIndex = currentState currentIx
+    applyStrategy
+
+    -- State after turn played
+    newState <- get
+
+    -- Print player after their turn
+    let playerToPrint = players newState !! aboutToPlayIndex
+        hasPlayerFinished =
+          if finished playerToPrint
+          then "They have finished!"
+          else "They are not finished yet!"
+        playerMessage = "After " ++ pName playerToPrint ++ "'s turn: " ++ "Hand: " ++ show (hand playerToPrint) ++ ", Face-Up: " ++ show (faceUp playerToPrint) ++ ", Face-Down: " ++ show (faceDown playerToPrint) ++ ". " ++ hasPlayerFinished ++ "\n"
+
+    -- Print discard pile state and if it was burned
+    discardMessage <- if wasPileBurned newState then do
+      modify (\s -> s { wasPileBurned = False})
+      return $ "The discard pile was burned! It is now empty." ++ "\n"
+      else do
+        return $ "Current state of discard pile: " ++ show (discardPile newState) ++ "\n"
+
+    modify (\s -> s { turnNumber = turnNumber s + 1 })
+    restOfLog <- gameLoopWithHistory
+    return (startMessage ++ firstTurnMessage ++ playerMessage ++ discardMessage ++ restOfLog)
+
+
 runOneGameWithHistory :: IO ()
+
+-- This should build a game with players that have different strategies
+-- Two using basicStrategy and one using basicStrategySets
+
+runOneGameWithHistory = do
+  gen <- getStdGen
+
+  let initialState = GameState {
+    players = [],
+    currentIx = 0,
+    drawPile = [],
+    discardPile = [],
+    burnedPiles = [],
+    rng = gen,
+    finishedOrder = [],
+    turnNumber = 1,
+    wasPileBurned = False
+  }
+
+  let (result, finalState) = runState (buildInitialState >> gameLoopWithHistory) initialState
+
+  putStrLn result
 
 --------------------------------------------------------------------------------
 -- Step 4 
@@ -367,6 +477,8 @@ playOneGameStep4 :: [Extension] -> IO ()
 -- Step 5 — Smart Player and Tournaments
 --------------------------------------------------------------------------------
 smartStrategy :: State GameState Deck
+-- Currently, basicStrategySets treats sets of the same length but different ranks as equal
+-- Playing sets of lower cards would be better if possible
 
 playTournament :: Int -> IO [(String, Int)]
 
@@ -526,7 +638,9 @@ playOneGame = do
     discardPile = [],
     burnedPiles = [],
     rng = gen,
-    finishedOrder = []
+    finishedOrder = [],
+    turnNumber = 1,
+    wasPileBurned = False
   }
 
   let (result, finalState) = runState (buildInitialState >> gameLoop) initialState
@@ -537,9 +651,9 @@ buildInitialState :: State GameState ()
 
 buildInitialState = do
   -- For three players
-  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = []}
-  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = []}
-  let player3 = Player {pId = 3, pName = "Cassidy", hand = [], faceUp = [], faceDown = []}
+  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
+  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
+  let player3 = Player {pId = 3, pName = "Cassidy", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
 
   -- Creating the players list
   modify (\s -> s {players = [player1, player2, player3]})
@@ -603,21 +717,108 @@ countCard :: Card -> Deck -> Int
 countCard _ [] = 0
 countCard card deck = length (filter (== card) deck)
 
+basicStrategyNoState :: State GameState Deck
+
+basicStrategyNoState = do
+  currentState <- get
+  let currentPlayer = players currentState !! currentIx currentState
+  let currentHand = hand currentPlayer
+  let currentDrawPile = drawPile currentState
+  let currentDiscard = discardPile currentState
+  let currentFaceUp = faceUp currentPlayer
+
+  let topCard = last currentDiscard
+
+  -- If no hand cards
+  if null currentHand then
+    -- If there is no draw cards and you have no hand cards, you can play face up cards
+    if null currentDrawPile && null currentHand && not null currentFaceUp then do
+      -- Card is taken from face-up cards
+      let maybeCard = findLowestCardInDeck (validPlays topCard currentFaceUp)
+      case maybeCard of
+        Just card -> do
+          return [card]
+        Nothing -> return []
+    else
+      -- Otherwise, there is nothing you can play legally
+      return []
+  else do
+    -- Card is taken from hand
+    let maybeCard = findLowestCardInDeck (validPlays topCard currentHand)
+    case maybeCard of
+        Just card -> do
+          return [card]
+        Nothing -> return []
 
 
+basicStrategySetsNoState :: State GameState Deck
+
+basicStrategySets = do
+  currentState <- get
+  let currentPlayer = players currentState !! currentIx currentState
+  let currentHand = hand currentPlayer
+  let currentDrawPile = drawPile currentState
+  let currentDiscard = discardPile currentState
+  let currentFaceUp = faceUp currentPlayer
+
+  let topCard = last currentDiscard
+
+  -- If no hand cards
+  if null currentHand then
+    -- If there is no draw cards and you have no hand cards, you can play face up cards
+    if null currentDrawPile && null currentHand && not null currentFaceUp then do
+
+      -- Card(s) is/are taken from face-up cards
+      let cardsToPlay = findFaceUpSets currentFaceUp
+
+      -- If there is no set (only one card returned), we should instead just pick the lowest ranked card (basicStrategy)
+      if length cardsToPlay == 1 then do
+        let maybeCard = findLowestCardInDeck (validPlays topCard currentFaceUp)
+        case maybeCard of
+          -- If there is a valid card, return it
+          Just card -> do
+            return [card]
+          Nothing -> return []
+      else do
+        return cardsToPlay
+    else
+      return []
+  else do
+    -- Card(s) is/are taken from hand
+    let cardsToPlay = findLargestSet currentHand
+
+    if length cardsToPlay == 1 then do
+      let maybeCard = findLowestCardInDeck (validPlays topCard currentHand)
+      case maybeCard of
+        -- If there is a valid card, return it
+        Just card -> do
+          return [card]
+        Nothing -> return []
+    else do
+      return cardsToPlay
+
+-- Takes the finishing order and composes a message of winning order
+makeFinishingMessage :: [PlayerId] -> State GameState String
+
+makeFinishingMessage [] = return ""
+
+makeFinishingMessage (currentId:rest) = do
+  currentState <- get
+  let Just nextPlayer = find (\p -> pId p == currentId) (players currentState)
+  let nextPlayerName = pName nextPlayer
+  restOfMessage <- makeFinishingMessage rest
+  return (nextPlayerName ++ ", " ++ restOfMessage)
+
+findLosingPlayerName :: [Player] -> State GameState String
+
+findLosingPlayerName [] = return ""
+
+findLosingPlayerName (player:rest) = do
+  currentState <- get
+  if (pId player) `elem` (finishedOrder currentState)
+    then findLosingPlayerName rest
+    else return (pName player)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-  -- TODO: 8s must be transparent
-  -- 7s must cause the lower or equal to rule
+-- TODO: 8s must be transparent
+-- 7s must cause the lower or equal to rule
