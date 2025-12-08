@@ -33,9 +33,9 @@ data Player = Player
   , faceDown  :: [Card]
   , finished :: Bool
   , strategy :: Int -- 0: Basic, 1: Sets, 2: Advanced
-  }
+  } deriving (Show, Eq)
 
--- Game state 
+
 data GameState = GameState
   { players       :: [Player]    -- clockwise order
   , currentIx     :: Int         -- index into players
@@ -46,12 +46,11 @@ data GameState = GameState
   , finishedOrder :: [PlayerId]
   , turnNumber :: Int
   , wasPileBurned :: Bool
+  , wasPilePickedUp :: Bool
   } deriving (Show)
-
 
 -- Different extension rules we can toggle
 data Extension = ExtReverse8 | ExtThree3s | ExtNineClubs
-  deriving (Eq, Show)
 
 --------------------------------------------------------------------------------
 -- Step 1 
@@ -62,10 +61,9 @@ legalPlay :: Maybe Card -> Card -> Bool
 legalPlay Nothing placedCard = True
 
 legalPlay (Just (Card bottomRank bottomSuit)) (Card placedRank placedSuit)
-  | placedRank == 2 || placedRank == 8 || placedRank == 10 = True
+  | placedRank == R2 || placedRank == R8 || placedRank == R10 = True
   | bottomRank <= placedRank = True
   | otherwise = False
--- Accepts a card and a list of cards, returns the subset of the cards allowed to be placed atop the single card
 validPlays :: Maybe Card -> Deck -> Deck
 
 validPlays Nothing deck = deck
@@ -76,14 +74,13 @@ validPlays (Just (Card bottomRank bottomSuit)) (Card heldRank heldSuit:xs)
   | otherwise = validPlays (Just (Card bottomRank bottomSuit)) xs
 
 dealCards :: Int -> State GameState Deck
-
 dealCards numOfPlayers = do
   currentState <- get
 
   let drawFromPile = drawPile currentState
   let numOfCards = 9 * numOfPlayers
-
   let cardsToDeal = take numOfCards (reverse drawFromPile)
+
 
   let newDrawPile = reverse (drop numOfCards (reverse drawFromPile))
 
@@ -95,14 +92,13 @@ giveWastePileTo :: Player -> State GameState ()
 
 giveWastePileTo selectedPlayer = do
   currentState <- get
-
   let cardsToGive = discardPile currentState
-  let currentListOfPlayers = players currentState
 
-  let updatedPlayer = selectedPlayer {hand = hand selectedPlayer ++ cardsToGive}
+  let updatedPlayer = selectedPlayer { hand = hand selectedPlayer ++ cardsToGive }
   replacePlayer updatedPlayer
 
-  put currentState {discardPile = [Nothing]}
+  modify (\s -> s { discardPile = [], wasPilePickedUp = True })
+
 
 replenishCards :: Player -> State GameState ()
 
@@ -111,7 +107,7 @@ replenishCards selectedPlayer = do
   let currentDrawPile = drawPile currentState
   let handSize = length (hand selectedPlayer)
 
-  if currentDrawPile == [Nothing] || handSize >= 3
+  if null currentDrawPile || handSize >= 3
     then return ()
     else do
       let nextCard = last currentDrawPile
@@ -121,12 +117,14 @@ replenishCards selectedPlayer = do
 
       let updatedPlayer = selectedPlayer {hand = hand selectedPlayer ++ [nextCard]}
       replacePlayer updatedPlayer
-      put currentState {drawPile = newDrawPile}
+      modify (\s -> s {drawPile = newDrawPile})
 
       replenishCards updatedPlayer
 
 
 shuffleDeck :: StdGen -> Deck -> Deck
+
+-- Could possibly be better - Fisher-Yates
 
 shuffleDeck _ [] = []
 shuffleDeck _ [x] = [x]
@@ -152,12 +150,12 @@ basicStrategy = do
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
-  let topCard = last currentDiscard
+  let topCard = listToMaybe (reverse (discardPile currentState))
 
   -- If no hand cards
   if null currentHand then
     -- If there is no draw cards and you have no hand cards, you can play face up cards
-    if null currentDrawPile && null currentHand && not null currentFaceUp then do
+    if null currentDrawPile && null currentHand && not (null currentFaceUp) then do
       -- Card is taken from face-up cards
       let maybeCard = findLowestCardInDeck (validPlays topCard currentFaceUp)
       case maybeCard of
@@ -193,7 +191,7 @@ applyStrategy = do
 
   unless hasPlayerFinished $ do
     let currentDiscard = discardPile currentState
-    let topCard = last currentDiscard
+    let topCard = listToMaybe (reverse (discardPile currentState))
 
     cardsToPlay <- basicStrategy
 
@@ -204,7 +202,7 @@ applyStrategy = do
         let newDiscard = currentDiscard ++ cardsToPlay
         modify (\s -> s { discardPile = newDiscard })
         has4OAK <- checkFor4OAK
-        Control.Monad.when (rank (last newDiscard) == R10 || has4OAK) $ modify (\s -> s { discardPile = [], burnedPiles = burnedPiles s ++ [newDiscard] })
+        Control.Monad.when (rank (last newDiscard) == R10 || has4OAK) $ modify (\s -> s { discardPile = [], burnedPiles = burnedPiles s ++ [newDiscard], wasPileBurned = True })
         newState <- get
         Control.Monad.when (noMoreCards currentPlayer && null (drawPile newState)) $ do
           modify (\s -> s {finishedOrder = finishedOrder s ++ [pId currentPlayer]})
@@ -213,29 +211,46 @@ applyStrategy = do
 
     else if null (hand currentPlayer) && null (faceUp currentPlayer)
     then do
+      if not (noMoreCards currentPlayer) then do
         chosenFaceDown <- chooseFaceDownCard currentPlayer
-        if legalPlay (Just topCard) chosenFaceDown
-        then do
-            -- Legal play from face down
+        -- Remove the chosen face-down card from the player's faceDown list so it can't be replayed
+        let remainingFaceDown = filter (/= chosenFaceDown) (faceDown currentPlayer)
+        let playerAfterRemoval = currentPlayer { faceDown = remainingFaceDown }
+        replacePlayer playerAfterRemoval
+        if legalPlay topCard chosenFaceDown
+          then do
+            -- Legal play from face down: add to discard (card already removed from faceDown)
             let newDiscard = currentDiscard ++ [chosenFaceDown]
-            modify (\s -> s { discardPile = newDiscard })
+            modify (\st -> st { discardPile = newDiscard })
             newState <- get
-            Control.Monad.when (noMoreCards currentPlayer && null (drawPile newState)) $ do
-              modify (\s -> s {finishedOrder = finishedOrder s ++ [pId currentPlayer]})
-              let updatedPlayer = currentPlayer {finished = True}
+            Control.Monad.when (noMoreCards playerAfterRemoval && null (drawPile newState)) $ do
+              modify (\st -> st { finishedOrder = finishedOrder st ++ [pId playerAfterRemoval] })
+              let updatedPlayer = playerAfterRemoval { finished = True }
               replacePlayer updatedPlayer
-        else do
-            -- Illegal play from face down
+          else do
+            -- Illegal play from face down: put chosen card on discard, then give waste pile to player
             let newDiscard = currentDiscard ++ [chosenFaceDown]
-            modify (\s -> s { discardPile = newDiscard })
-            giveWastePileTo currentPlayer
+            modify (\st -> st { discardPile = newDiscard, wasPilePickedUp = True})
+            giveWastePileTo playerAfterRemoval
+      else do
+        newState <- get
+        if null (drawPile newState) then do
+          modify (\st -> st { finishedOrder = finishedOrder st ++ [pId currentPlayer] })
+          let updatedPlayer = currentPlayer { finished = True }
+          replacePlayer updatedPlayer
+        else
+          return ()
+
+        
     else
         -- No legal plays from hand or face up
         -- Handling an illegal face up
         if null (hand currentPlayer) then do
           discardFaceUp currentPlayer
+          modify (\st -> st {wasPilePickedUp = True})
           giveWastePileTo currentPlayer
         else do
+          modify (\st -> st {wasPilePickedUp = True})
           giveWastePileTo currentPlayer
 
     -- Replenish player's cards if they havent finished
@@ -273,7 +288,7 @@ gameLoop = do
     otherPlayerNames <- makeFinishingMessage otherPlayerIds
 
     -- Print the positions of other players
-  
+
     let newMessage = "First winner: " ++ winningPlayerName ++ ", followed by, in this order: " ++ otherPlayerNames ++ " The loser is: " ++ losingPlayerName ++ "\n"
 
     return newMessage
@@ -315,12 +330,12 @@ basicStrategySets = do
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
-  let topCard = last currentDiscard
+  let topCard = listToMaybe (reverse (discardPile currentState))
 
   -- If no hand cards
   if null currentHand then
     -- If there is no draw cards and you have no hand cards, you can play face up cards
-    if null currentDrawPile && null currentHand && not null currentFaceUp then do
+    if null currentDrawPile && null currentHand && not (null currentFaceUp) then do
 
       -- Card(s) is/are taken from face-up cards
       let cardsToPlay = findFaceUpSets currentFaceUp
@@ -381,18 +396,18 @@ gameLoopWithHistory = do
           if strat == 0
           then do
             cardToPlay <- basicStrategyNoState
-            return $ "The starting player will play: " ++ show cardToPlay
+            return $ "The starting player will play: " ++ show cardToPlay ++ "\n"
 
           -- Basic Strategy Sets
           else if strat == 1
             then do
               cardsToPlay <- basicStrategySetsNoState
-              return $ "The starting player will play: " ++ show cardsToPlay
-          
+              return $ "The starting player will play: " ++ show cardsToPlay ++ "\n"
+
           -- Advanced strategy (Not yet implemented)
             else
-              ""
-        else ""
+                return ""
+        else return ""
 
   --Finishing the game
   if length (finishedOrder currentState) == numOfPlayers - 1 then do
@@ -418,7 +433,7 @@ gameLoopWithHistory = do
     -- Start the next turn
 
     -- Index of about to play player
-    let aboutToPlayIndex = currentState currentIx
+    let aboutToPlayIndex = currentIx currentState 
     applyStrategy
 
     -- State after turn played
@@ -430,18 +445,24 @@ gameLoopWithHistory = do
           if finished playerToPrint
           then "They have finished!"
           else "They are not finished yet!"
-        playerMessage = "After " ++ pName playerToPrint ++ "'s turn: " ++ "Hand: " ++ show (hand playerToPrint) ++ ", Face-Up: " ++ show (faceUp playerToPrint) ++ ", Face-Down: " ++ show (faceDown playerToPrint) ++ ". " ++ hasPlayerFinished ++ "\n"
+        playerMessage = "After " ++ pName playerToPrint ++ "'s turn: " ++ "\n" ++ "Hand: " ++ show (hand playerToPrint) ++ "\n" ++ ", Face-Up: " ++ show (faceUp playerToPrint) ++ "\n" ++ ", Face-Down: " ++ show (faceDown playerToPrint) ++ "\n" ++ hasPlayerFinished ++ "\n"
 
     -- Print discard pile state and if it was burned
-    discardMessage <- if wasPileBurned newState then do
+    burnMessage <- if wasPileBurned newState then do
       modify (\s -> s { wasPileBurned = False})
       return $ "The discard pile was burned! It is now empty." ++ "\n"
       else do
-        return $ "Current state of discard pile: " ++ show (discardPile newState) ++ "\n"
+        return ""
+    
+    pickUpMessage <- if wasPilePickedUp newState then do
+      modify (\s -> s { wasPilePickedUp = False})
+      return $ "The discard pile was picked up! It is now empty." ++ "\n"
+      else do
+        return ""
 
     modify (\s -> s { turnNumber = turnNumber s + 1 })
     restOfLog <- gameLoopWithHistory
-    return (startMessage ++ firstTurnMessage ++ playerMessage ++ discardMessage ++ restOfLog)
+    return (startMessage ++ firstTurnMessage ++ playerMessage ++ burnMessage ++ pickUpMessage ++ restOfLog)
 
 
 runOneGameWithHistory :: IO ()
@@ -461,26 +482,35 @@ runOneGameWithHistory = do
     rng = gen,
     finishedOrder = [],
     turnNumber = 1,
-    wasPileBurned = False
+    wasPileBurned = False,
+    wasPilePickedUp = False
   }
 
   let (result, finalState) = runState (buildInitialState >> gameLoopWithHistory) initialState
 
   putStrLn result
 
---------------------------------------------------------------------------------
--- Step 4 
---------------------------------------------------------------------------------
-playOneGameStep4 :: [Extension] -> IO ()
+playOneGame :: IO ()
 
---------------------------------------------------------------------------------
--- Step 5 — Smart Player and Tournaments
---------------------------------------------------------------------------------
-smartStrategy :: State GameState Deck
--- Currently, basicStrategySets treats sets of the same length but different ranks as equal
--- Playing sets of lower cards would be better if possible
+playOneGame = do
+  gen <- getStdGen
 
-playTournament :: Int -> IO [(String, Int)]
+  let initialState = GameState {
+    players = [],
+    currentIx = 0,
+    drawPile = [],
+    discardPile = [],
+    burnedPiles = [],
+    rng = gen,
+    finishedOrder = [],
+    turnNumber = 1,
+    wasPileBurned = False,
+    wasPilePickedUp = False
+  }
+
+  let (result, finalState) = runState (buildInitialState >> gameLoop) initialState
+
+  putStrLn result
 
 --------------------------------------------------------------------------------
 -- Helper Functions
@@ -502,8 +532,7 @@ findLowestCardInDecks (deck:rest)
 findLowestCardInDeck :: Deck -> Maybe Card
 
 findLowestCardInDeck deck =
-  let filteredDeck = filter (\c -> rank >= R3) deck
-  in if null filteredDeck then Nothing else Just (minimum filteredDeck)
+  if null deck then Nothing else Just (minimum deck)
 
 -- Returns the hands of a list of players
 getPlayerHands :: [Player] -> [Deck]
@@ -552,13 +581,12 @@ replacePlayer :: Player -> State GameState ()
 -- Accepts the new player as a parameter
 replacePlayer newPlayer = do
   currentState <- get
-  let playerIndex = currentIx currentState
   let playerList = players currentState
-
-  let (xs, y:ys) = splitAt playerIndex playerList
-  let newPlayerList = xs ++ (newPlayer : ys)
-
-  put currentState {players = newPlayerList}
+  case findIndex (\p -> pId p == pId newPlayer) playerList of
+    Just idx -> do
+      let newPlayerList = take idx playerList ++ [newPlayer] ++ drop (idx + 1) playerList
+      put currentState { players = newPlayerList }
+    Nothing -> return ()
 
 distributeCards :: Deck -> State GameState ()
 
@@ -570,45 +598,50 @@ distributeCards cardsToDistribute  = do
   currentState <- get
   let nextCard = last cardsToDistribute
   let restOfCards = init cardsToDistribute
+  let noMoreCards = null restOfCards
   let currentPlayer = players currentState !! currentIx currentState
 
-  -- Add cards to hand
-  if length (hand currentPlayer) < 3 then do
-    let newHand = hand currentPlayer ++ [nextCard]
-    let newPlayer = currentPlayer {hand = newHand}
-    replacePlayer newPlayer
-  else
-    -- Add cards to face up
-    if length (faceUp currentPlayer) < 3 then do
-      let newFaceUp = faceUp currentPlayer ++ [nextCard]
-      let newPlayer = currentPlayer {faceUp = newFaceUp}
-      replacePlayer newPlayer
-    else
-      -- Add cards to face down
-      if length (faceDown currentPlayer) < 3 then do
+  -- If the current player still needs cards
+  if length (hand currentPlayer) < 3 || length (faceUp currentPlayer) < 3 || length (faceDown currentPlayer) < 3 then
+    if length (faceDown currentPlayer) < 3 then do
         let newFaceDown = faceDown currentPlayer ++ [nextCard]
         let newPlayer = currentPlayer {faceDown = newFaceDown}
         replacePlayer newPlayer
-      else
-        -- If there are more players to distribute to, carry on
-        if currentIx currentState < length (players currentState) - 1 then
-          modify (\s -> s { currentIx = currentIx s + 1 })
-          distributeCards restOfCards
-        else
-          -- Reset current index after distribution to all players
-          modify (\s -> s { currentIx = 0 })
-
+        unless noMoreCards $ do
+            distributeCards restOfCards
+    else if length (faceUp currentPlayer) < 3 then do
+        let newFaceUp = faceUp currentPlayer ++ [nextCard]
+        let newPlayer = currentPlayer {faceUp = newFaceUp}
+        replacePlayer newPlayer
+        unless noMoreCards $ do
+            distributeCards restOfCards
+    else if length (hand currentPlayer) < 3 then do
+        let newHand = hand currentPlayer ++ [nextCard]
+        let newPlayer = currentPlayer {hand = newHand}
+        replacePlayer newPlayer
+        unless noMoreCards $ do
+            distributeCards restOfCards
+    else
+        return ()
+  else do
+    modify (\s -> s {currentIx = currentIx s + 1})
+    distributeCards cardsToDistribute
+    
 
 chooseFaceDownCard :: Player -> State GameState Card
 
 chooseFaceDownCard player = do
   currentState <- get
   let gen = rng currentState
+
   let (cardIndex, newGen) = randomR (0, length (faceDown player) - 1) gen
   let chosenCard = faceDown player !! cardIndex
 
   put currentState {rng = newGen}
   return chosenCard
+ 
+
+    
 
 -- Check that the top of the discard is 4 of a kind
 checkFor4OAK :: State GameState Bool
@@ -617,35 +650,13 @@ checkFor4OAK = do
   currentState <- get
   let currentDiscard = discardPile currentState
   let topCards = take 4 (reverse currentDiscard)
-  let topCard = head topCards
-  let filteredList = filter (== topCard) topCards
-
-  if length filteredList == 4 then
-    return True
-  else
+  if length topCards < 4 then
     return False
+  else do
+    let topCard = head topCards
+    let filteredList = filter (== topCard) topCards
+    return (length filteredList == 4)
 
-
-playOneGame :: IO ()
-
-playOneGame = do
-  gen <- getStdGen
-
-  let initialState = GameState {
-    players = [],
-    currentIx = 0,
-    drawPile = [],
-    discardPile = [],
-    burnedPiles = [],
-    rng = gen,
-    finishedOrder = [],
-    turnNumber = 1,
-    wasPileBurned = False
-  }
-
-  let (result, finalState) = runState (buildInitialState >> gameLoop) initialState
-
-  putStrLn result
 
 buildInitialState :: State GameState ()
 
@@ -659,7 +670,7 @@ buildInitialState = do
   modify (\s -> s {players = [player1, player2, player3]})
 
   -- Creating the deck
-  gen <- getStdGen
+  gen <- gets rng
   let playDeck = shuffleDeck gen fullDeck
   modify (\s -> s {drawPile = playDeck})
 
@@ -727,12 +738,12 @@ basicStrategyNoState = do
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
-  let topCard = last currentDiscard
+  let topCard = listToMaybe (reverse (discardPile currentState))
 
   -- If no hand cards
   if null currentHand then
     -- If there is no draw cards and you have no hand cards, you can play face up cards
-    if null currentDrawPile && null currentHand && not null currentFaceUp then do
+    if null currentDrawPile && null currentHand && not (null currentFaceUp) then do
       -- Card is taken from face-up cards
       let maybeCard = findLowestCardInDeck (validPlays topCard currentFaceUp)
       case maybeCard of
@@ -753,7 +764,7 @@ basicStrategyNoState = do
 
 basicStrategySetsNoState :: State GameState Deck
 
-basicStrategySets = do
+basicStrategySetsNoState = do
   currentState <- get
   let currentPlayer = players currentState !! currentIx currentState
   let currentHand = hand currentPlayer
@@ -761,12 +772,12 @@ basicStrategySets = do
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
-  let topCard = last currentDiscard
+  let topCard = listToMaybe (reverse (discardPile currentState))
 
   -- If no hand cards
   if null currentHand then
     -- If there is no draw cards and you have no hand cards, you can play face up cards
-    if null currentDrawPile && null currentHand && not null currentFaceUp then do
+    if null currentDrawPile && null currentHand && not (null currentFaceUp) then do
 
       -- Card(s) is/are taken from face-up cards
       let cardsToPlay = findFaceUpSets currentFaceUp
