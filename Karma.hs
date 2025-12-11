@@ -1,4 +1,4 @@
-module KarmaTest1 where
+module KarmaBrief where
 
 import System.Random
 
@@ -50,10 +50,14 @@ data GameState = GameState
   , turnNumber :: Int
   , wasPileBurned :: Bool
   , wasPilePickedUp :: Bool
+  , extensions    :: [Extension]
+  , playDirection :: Int
+  , mustPickupNext :: Bool     
   } deriving (Show)
 
 -- Different extension rules we can toggle
 data Extension = ExtReverse8 | ExtThree3s | ExtNineClubs
+  deriving (Eq, Ord, Show, Read)
 
 --------------------------------------------------------------------------------
 -- Step 1 
@@ -61,20 +65,19 @@ data Extension = ExtReverse8 | ExtThree3s | ExtNineClubs
 -- Accepts a card and a card to be placed on top of it, returns true if the held card is allowed to be placed
 legalPlay :: Maybe Card -> Card -> Bool
 
-legalPlay Nothing placedCard = True
+legalPlay Nothing _ = True
 
-legalPlay (Just (Card bottomRank bottomSuit)) (Card placedRank placedSuit)
+legalPlay (Just (Card R2 _)) _ = True
+
+legalPlay (Just (Card bottomRank _)) (Card placedRank _)
   | placedRank == R2 || placedRank == R8 || placedRank == R10 = True
+  | bottomRank == R7 = placedRank <= R7
   | bottomRank <= placedRank = True
   | otherwise = False
+
 validPlays :: Maybe Card -> Deck -> Deck
-
 validPlays Nothing deck = deck
-validPlays (Just (Card bottomRank bottomSuit)) [] = []
-
-validPlays (Just (Card bottomRank bottomSuit)) (Card heldRank heldSuit:xs)
-  | heldRank >= bottomRank = Card heldRank heldSuit : validPlays (Just (Card bottomRank bottomSuit)) xs
-  | otherwise = validPlays (Just (Card bottomRank bottomSuit)) xs
+validPlays bottom deck  = filter (legalPlay bottom) deck
 
 dealCards :: Int -> State GameState Deck
 dealCards numOfPlayers = do
@@ -153,7 +156,7 @@ basicStrategy = do
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
-  let topCard = listToMaybe (reverse (discardPile currentState))
+  let topCard = topVisibleCard (discardPile currentState)
 
   -- If no hand cards
   if null currentHand then
@@ -184,97 +187,146 @@ basicStrategy = do
 
 
 applyStrategy :: State GameState ()
-
 applyStrategy = do
-  currentState <- get
-  let currentPlayerIndex = currentIx currentState
-  let playersList = players currentState
-  let currentPlayer = playersList !! currentPlayerIndex
-  let hasPlayerFinished = finished currentPlayer
+  st <- get
+  let currentPlayerIndex = currentIx st
+      playersList        = players st
+      currentPlayer      = playersList !! currentPlayerIndex
+      hasPlayerFinished  = finished currentPlayer
 
-  unless hasPlayerFinished $ do
-    let currentDiscard = discardPile currentState
-    let topCard = listToMaybe (reverse (discardPile currentState))
-
-    let currentStrategy = strategy currentPlayer
-
-    cardsToPlay <-
-      if currentStrategy == 0
-        then basicStrategy
-        else basicStrategySets
-
-    -- Turn action
-    if not (null cardsToPlay)
+  -- 1. Forced pickup from ExtThree3s
+  if mustPickupNext st && not hasPlayerFinished
     then do
-        -- Legal play from hand or face up
-        let newDiscard = currentDiscard ++ cardsToPlay
-        modify (\s -> s { discardPile = newDiscard })
-        has4OAK <- checkFor4OAK
-        Control.Monad.when (rank (last newDiscard) == R10 || has4OAK) $ modify (\s -> s { discardPile = [], burnedPiles = burnedPiles s ++ [newDiscard], wasPileBurned = True })
-        newState <- get
-        Control.Monad.when (noMoreCards currentPlayer && null (drawPile newState)) $ do
-          modify (\s -> s {finishedOrder = finishedOrder s ++ [pId currentPlayer]})
-          let updatedPlayer = currentPlayer {finished = True}
-          replacePlayer updatedPlayer
+      -- Next player must pick up entire discard pile
+      giveWastePileTo currentPlayer
+      modify (\s -> s { mustPickupNext = False })
+      -- No normal turn; go straight to next player
+      advanceToNextPlayer
+    else do
+      -- 2. Normal turn, unless they're already finished
+      unless hasPlayerFinished $ do
+        st1 <- get
+        let currentPlayer1  = players st1 !! currentIx st1
+            currentDiscard  = discardPile st1
+            topCard         = topVisibleCard currentDiscard
+            currentStrategy = strategy currentPlayer1
 
-    else if null (hand currentPlayer) && null (faceUp currentPlayer)
-    then do
-      if not (noMoreCards currentPlayer) then do
-        chosenFaceDown <- chooseFaceDownCard currentPlayer
-        -- Remove the chosen face-down card from the player's faceDown list so it can't be replayed
-        let remainingFaceDown = filter (/= chosenFaceDown) (faceDown currentPlayer)
-        let playerAfterRemoval = currentPlayer { faceDown = remainingFaceDown }
-        replacePlayer playerAfterRemoval
-        if legalPlay topCard chosenFaceDown
+        -- choose cards to play
+        cardsToPlay <-
+          if currentStrategy == 0
+            then basicStrategy
+            else basicStrategySets
+
+        if not (null cardsToPlay)
           then do
-            -- Legal play from face down: add to discard (card already removed from faceDown)
-            let newDiscard = currentDiscard ++ [chosenFaceDown]
-            modify (\st -> st { discardPile = newDiscard })
-            newState <- get
-            Control.Monad.when (noMoreCards playerAfterRemoval && null (drawPile newState)) $ do
-              modify (\st -> st { finishedOrder = finishedOrder st ++ [pId playerAfterRemoval] })
-              let updatedPlayer = playerAfterRemoval { finished = True }
+            -- Legal play from hand or face-up
+            st2 <- get
+            let currentDiscard2 = discardPile st2
+                newDiscard      = currentDiscard2 ++ cardsToPlay
+
+            modify (\s -> s { discardPile = newDiscard })
+
+            -- Burning: 10 or 4-of-a-kind
+            has4OAK <- checkFor4OAK
+            when (rank (last newDiscard) == R10 || has4OAK) $
+              modify (\s -> s { discardPile    = []
+                              , burnedPiles   = burnedPiles s ++ [newDiscard]
+                              , wasPileBurned = True
+                              })
+
+            -- Extension logic
+            exts <- gets extensions
+
+            -- ExtReverse8: any 8 reverses direction
+            when (ExtReverse8 `elem` exts &&
+                  any ((== R8) . rank) cardsToPlay) $
+              modify (\s -> s { playDirection = negate (playDirection s) })
+
+            -- ExtNineClubs: 9♣ steals a random card from next active player
+            when (ExtNineClubs `elem` exts &&
+                  any (\c -> rank c == R9 && suit c == Clubs) cardsToPlay) $ do
+              mIx <- nextActivePlayerIndex
+              case mIx of
+                Just victimIx -> stealRandomCardFrom victimIx
+                Nothing       -> return ()
+
+            -- ExtThree3s: exactly three 3s and pile not burned -> next player must pick up
+            stAfter <- get
+            let numThreesPlayed = length (filter ((== R3) . rank) cardsToPlay)
+            when (ExtThree3s `elem` exts &&
+                  numThreesPlayed == 3 &&
+                  not (wasPileBurned stAfter)) $
+              modify (\s -> s { mustPickupNext = True })
+
+            -- Check if current player has finished after all effects
+            st3 <- get
+            let currentPlayer3 = players st3 !! currentIx st3
+            when (noMoreCards currentPlayer3 && null (drawPile st3)) $ do
+              modify (\s -> s { finishedOrder = finishedOrder s ++ [pId currentPlayer3] })
+              let updatedPlayer = currentPlayer3 { finished = True }
               replacePlayer updatedPlayer
+
           else do
-            -- Illegal play from face down: put chosen card on discard, then give waste pile to player
-            let newDiscard = currentDiscard ++ [chosenFaceDown]
-            modify (\st -> st { discardPile = newDiscard, wasPilePickedUp = True})
-            giveWastePileTo playerAfterRemoval
-      else do
-        newState <- get
-        if null (drawPile newState) then do
-          modify (\st -> st { finishedOrder = finishedOrder st ++ [pId currentPlayer] })
-          let updatedPlayer = currentPlayer { finished = True }
-          replacePlayer updatedPlayer
-        else
-          return ()
+            -- 3. No legal plays from hand or face-up
+            stNoPlay <- get
+            let p       = players stNoPlay !! currentIx stNoPlay
+                topCard = topVisibleCard (discardPile stNoPlay)
 
-        
-    else
-        -- No legal plays from hand or face up
-        -- Handling an illegal face up
-        if null (hand currentPlayer) then do
-          discardFaceUp currentPlayer
-          modify (\st -> st {wasPilePickedUp = True})
-          giveWastePileTo currentPlayer
-        else do
-          modify (\st -> st {wasPilePickedUp = True})
-          giveWastePileTo currentPlayer
+            if null (hand p) && null (faceUp p)
+              then do
+                -- face-down phase
+                if not (noMoreCards p)
+                  then do
+                    chosenFaceDown <- chooseFaceDownCard p
+                    let remainingFaceDown = filter (/= chosenFaceDown) (faceDown p)
+                        playerAfterRemoval = p { faceDown = remainingFaceDown }
+                    replacePlayer playerAfterRemoval
+                    if legalPlay topCard chosenFaceDown
+                      then do
+                        -- legal face-down play
+                        stFd <- get
+                        let newDiscard = discardPile stFd ++ [chosenFaceDown]
+                        modify (\st' -> st' { discardPile = newDiscard })
+                        stFd2 <- get
+                        when (noMoreCards playerAfterRemoval && null (drawPile stFd2)) $ do
+                          modify (\st' -> st' { finishedOrder = finishedOrder st' ++ [pId playerAfterRemoval] })
+                          let updatedPlayer = playerAfterRemoval { finished = True }
+                          replacePlayer updatedPlayer
+                      else do
+                        -- illegal face-down play: add card then pick up pile
+                        stFd <- get
+                        let newDiscard = discardPile stFd ++ [chosenFaceDown]
+                        modify (\st' -> st' { discardPile = newDiscard, wasPilePickedUp = True })
+                        giveWastePileTo playerAfterRemoval
+                  else do
+                    -- no cards anywhere, check drawPile to mark finished
+                    stFd <- get
+                    if null (drawPile stFd)
+                      then do
+                        modify (\st' -> st' { finishedOrder = finishedOrder st' ++ [pId p] })
+                        let updatedPlayer = p { finished = True }
+                        replacePlayer updatedPlayer
+                      else return ()
+              else do
+                -- still have hand or face-up cards but no legal play -> pick up waste pile
+                if null (hand p)
+                  then do
+                    discardFaceUp p
+                    modify (\st' -> st' { wasPilePickedUp = True })
+                    giveWastePileTo p
+                  else do
+                    modify (\st' -> st' { wasPilePickedUp = True })
+                    giveWastePileTo p
 
-    -- Replenish player's cards if they havent finished
-    newState <- get
-    let newPlayer = players newState !! currentIx newState
-    unless (finished newPlayer) $ do
-      replenishCards currentPlayer
+        -- Replenish player's cards if they haven't finished
+        stAfterTurn <- get
+        let newPlayer = players stAfterTurn !! currentIx stAfterTurn
+        unless (finished newPlayer) $
+          replenishCards newPlayer
 
-  -- Move to next player
-  let nextPlayerIndex =
-        if currentPlayerIndex == length playersList - 1
-        then 0
-        else currentPlayerIndex + 1
-  modify (\s -> s { currentIx = nextPlayerIndex })
+      -- 4. Move to next player
+      advanceToNextPlayer
 
-  modify (\s -> s { turnNumber = turnNumber s + 1 })
 
 gameLoop :: State GameState String
 gameLoop = do
@@ -338,7 +390,7 @@ basicStrategySets = do
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
-  let topCard = listToMaybe (reverse (discardPile currentState))
+  let topCard = topVisibleCard (discardPile currentState)
 
   -- If no hand cards
   if null currentHand then
@@ -492,14 +544,17 @@ runOneGameWithHistory = do
   let initialState = GameState {
     players = [],
     currentIx = 0,
-    drawPile = [],
+    drawPile = fullDeck,
     discardPile = [],
     burnedPiles = [],
     rng = gen,
     finishedOrder = [],
     turnNumber = 1,
     wasPileBurned = False,
-    wasPilePickedUp = False
+    wasPilePickedUp = False,
+    extensions = [],
+    playDirection = 1,
+    mustPickupNext = False
   }
 
   let (result, finalState) = runState (buildInitialState >> gameLoopWithHistory) initialState
@@ -508,25 +563,64 @@ runOneGameWithHistory = do
 
 playOneGame :: IO ()
 
+--Bug: Doesnt reset wasPileBurned when using extensions
 playOneGame = do
   gen <- getStdGen
 
   let initialState = GameState {
     players = [],
     currentIx = 0,
-    drawPile = [],
+    drawPile = fullDeck,
     discardPile = [],
     burnedPiles = [],
     rng = gen,
     finishedOrder = [],
     turnNumber = 1,
     wasPileBurned = False,
-    wasPilePickedUp = False
+    wasPilePickedUp = False,
+    extensions = [],
+    playDirection = 1,
+    mustPickupNext = False
   }
 
   let (result, finalState) = runState (buildInitialState >> gameLoop) initialState
 
   putStrLn result
+
+--------------------------------------------------------------------------------
+-- Step 4 
+--------------------------------------------------------------------------------
+playOneGameStep4 :: [Extension] -> IO ()
+
+playOneGameStep4 exts = do
+  gen <- getStdGen
+  let initialState = GameState
+        { players       = []
+        , currentIx     = 0
+        , drawPile      = []
+        , discardPile   = []
+        , burnedPiles   = []
+        , rng           = gen
+        , finishedOrder = []
+        , turnNumber    = 1
+        , wasPileBurned = False
+        , wasPilePickedUp = False
+        , extensions    = exts
+        , playDirection = 1
+        , mustPickupNext = False
+        }
+
+  let (result, _) = runState (buildInitialState >> gameLoopWithHistory) initialState
+  putStrLn result
+
+
+--------------------------------------------------------------------------------
+-- Step 5 — Smart Player and Tournaments
+--------------------------------------------------------------------------------
+--smartStrategy :: State GameState Deck
+
+--playTournament :: Int -> IO [(String, Int)]
+
 
 --------------------------------------------------------------------------------
 -- Helper Functions
@@ -743,7 +837,7 @@ basicStrategyNoState = do
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
-  let topCard = listToMaybe (reverse (discardPile currentState))
+  let topCard = topVisibleCard (discardPile currentState)
 
   -- If no hand cards
   if null currentHand then
@@ -777,7 +871,7 @@ basicStrategySetsNoState = do
   let currentDiscard = discardPile currentState
   let currentFaceUp = faceUp currentPlayer
 
-  let topCard = listToMaybe (reverse (discardPile currentState))
+  let topCard = topVisibleCard (discardPile currentState)
 
   -- If no hand cards
   if null currentHand then
@@ -835,6 +929,79 @@ findLosingPlayerName (player:rest) = do
     then findLosingPlayerName rest
     else return (pName player)
 
+-- Finds the first card under an eight
+topVisibleCard :: Pile -> Maybe Card
+topVisibleCard pile =
+  case dropWhile ((== R8) . rank) (reverse pile) of
+    []    -> Nothing
+    c : _ -> Just c
 
--- TODO: 8s must be transparent
--- 7s must cause the lower or equal to rule
+advanceToNextPlayer :: State GameState ()
+advanceToNextPlayer = do
+  st <- get
+  let ps   = players st
+      n    = length ps
+      dir  = playDirection st
+      cur  = currentIx st
+
+      nextIndex i = (i + dir) `mod` n
+
+      -- skip finished players
+      go i =
+        let p = ps !! i
+        in if finished p then go (nextIndex i) else i
+
+      newIx = go (nextIndex cur)
+
+  modify (\s -> s { currentIx = newIx
+                  , turnNumber = turnNumber s + 1
+                  })
+  
+  -- Find the next active (non-finished) player index,
+-- respecting current playDirection.
+nextActivePlayerIndex :: State GameState (Maybe Int)
+nextActivePlayerIndex = do
+  st <- get
+  let ps   = players st
+      n    = length ps
+      dir  = playDirection st
+      cur  = currentIx st
+
+      nextIndex i = (i + dir) `mod` n
+
+      go count i
+        | count >= n = Nothing   -- no active players
+        | otherwise =
+            let p = ps !! i
+            in if finished p
+                 then go (count + 1) (nextIndex i)
+                 else Just i
+  return (go 0 (nextIndex cur))
+
+
+-- Steal one random card from the target player's hand into the current player's hand
+stealRandomCardFrom :: Int -> State GameState ()
+stealRandomCardFrom targetIx = do
+  st <- get
+  let ps         = players st
+      curIx      = currentIx st
+      currentPl  = ps !! curIx
+      targetPl   = ps !! targetIx
+      targetHand = hand targetPl
+
+  if null targetHand
+    then return ()
+    else do
+      let gen          = rng st
+          (i, gen')    = randomR (0, length targetHand - 1) gen
+          stolenCard   = targetHand !! i
+          newTargetHand = take i targetHand ++ drop (i + 1) targetHand
+          newCurHand    = hand currentPl ++ [stolenCard]
+
+          updatedTarget = targetPl  { hand = newTargetHand }
+          updatedCur    = currentPl { hand = newCurHand }
+
+      put st { rng = gen' }
+      replacePlayer updatedCur
+      replacePlayer updatedTarget
+
