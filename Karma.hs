@@ -1,7 +1,11 @@
-module KarmaBrief where
+module KarmaTest1 where
+
+import System.Random
 
 import System.Random
 import Data.List
+import Data.Maybe (listToMaybe)
+import Control.Monad (when, unless)
 import Control.Monad.State
 import Data.Ord
 
@@ -13,7 +17,7 @@ data Rank = R2 | R3 | R4 | R5 | R6 | R7 | R8 | R9 | R10 | RJ | RQ | RK | RA
   deriving (Eq, Ord, Enum, Bounded, Show, Read)
 
 data Card = Card { rank :: Rank, suit :: Suit }
-  deriving (Eq, Show, Read)
+  deriving (Eq, Ord, Show, Read)
 
 type Deck = [Card]
 type Pile = [Card]
@@ -21,7 +25,6 @@ type Pile = [Card]
 fullDeck :: Deck
 fullDeck = [Card r s | r <- [R2 .. RA], s <- [Clubs .. Spades]]
 
--- Players
 type PlayerId   = Int
 type PlayerName = String
 
@@ -193,7 +196,12 @@ applyStrategy = do
     let currentDiscard = discardPile currentState
     let topCard = listToMaybe (reverse (discardPile currentState))
 
-    cardsToPlay <- basicStrategy
+    let currentStrategy = strategy currentPlayer
+
+    cardsToPlay <-
+      if currentStrategy == 0
+        then basicStrategy
+        else basicStrategySets
 
     -- Turn action
     if not (null cardsToPlay)
@@ -352,7 +360,12 @@ basicStrategySets = do
             return [card]
           Nothing -> return []
       else do
+        -- play the whole set from face-up
+        let newFaceUp = foldl (flip delete) currentFaceUp cardsToPlay
+        let updatedPlayer = currentPlayer { faceUp = newFaceUp }
+        replacePlayer updatedPlayer
         return cardsToPlay
+
     else
       return []
   else do
@@ -370,7 +383,11 @@ basicStrategySets = do
           return [card]
         Nothing -> return []
     else do
+      let newHand = foldl (flip delete) currentHand cardsToPlay
+      let updatedPlayer = currentPlayer { hand = newHand }
+      replacePlayer updatedPlayer
       return cardsToPlay
+
 
 
 gameLoopWithHistory :: State GameState String
@@ -448,21 +465,20 @@ gameLoopWithHistory = do
         playerMessage = "After " ++ pName playerToPrint ++ "'s turn: " ++ "\n" ++ "Hand: " ++ show (hand playerToPrint) ++ "\n" ++ ", Face-Up: " ++ show (faceUp playerToPrint) ++ "\n" ++ ", Face-Down: " ++ show (faceDown playerToPrint) ++ "\n" ++ hasPlayerFinished ++ "\n"
 
     -- Print discard pile state and if it was burned
-    burnMessage <- if wasPileBurned newState then do
-      modify (\s -> s { wasPileBurned = False})
-      return $ "The discard pile was burned! It is now empty." ++ "\n"
-      else do
-        return ""
-    
-    pickUpMessage <- if wasPilePickedUp newState then do
-      modify (\s -> s { wasPilePickedUp = False})
-      return $ "The discard pile was picked up! It is now empty." ++ "\n"
-      else do
-        return ""
+    discardMessage <-
+      if wasPileBurned newState then do
+        modify (\s -> s { wasPileBurned = False })
+        return "The discard pile was burned! It is now empty.\n"
+      else if wasPilePickedUp newState then do
+        modify (\s -> s { wasPilePickedUp = False })
+        return "The discard pile was picked up! It is now empty.\n"
+      else
+        return $ "Current state of discard pile: "
+          ++ show (discardPile newState) ++ "\n"
 
     modify (\s -> s { turnNumber = turnNumber s + 1 })
     restOfLog <- gameLoopWithHistory
-    return (startMessage ++ firstTurnMessage ++ playerMessage ++ burnMessage ++ pickUpMessage ++ restOfLog)
+    return (startMessage ++ firstTurnMessage ++ playerMessage ++ discardMessage ++ restOfLog)
 
 
 runOneGameWithHistory :: IO ()
@@ -662,9 +678,9 @@ buildInitialState :: State GameState ()
 
 buildInitialState = do
   -- For three players
-  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
-  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
-  let player3 = Player {pId = 3, pName = "Cassidy", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
+  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = [], finished = False, strategy=1}
+  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = [], finished = False, strategy=1}
+  let player3 = Player {pId = 3, pName = "Cassidy", hand = [], faceUp = [], faceDown = [], finished = False, strategy=1}
 
   -- Creating the players list
   modify (\s -> s {players = [player1, player2, player3]})
@@ -698,31 +714,20 @@ discardFaceUp player = do
 
 findFaceUpSets :: Deck -> Deck
 
-findFaceUpSets [] = []
-findFaceUpSets [card] = [card]
-
-findFaceUpSets (card:rest)
-  | length (filter (== card) fullList) > 1 = filter (== card) fullList
-  | otherwise =
-    if null (findFaceUpSets rest) then
-      [card]
-    else
-      findFaceUpSets rest
-  where
-    fullList = card : rest
+findFaceUpSets = findLargestSet
 
 findLargestSet :: Deck -> Deck
-
 findLargestSet [] = []
-findLargestSet [card] = [card]
+findLargestSet deck =
+  let groups =
+        groupBy (\c1 c2 -> rank c1 == rank c2) $
+        sortBy (comparing rank) deck
 
-findLargestSet (card:deck)
-  | countCard card fullDeck > length maxCount = filter (== card) fullDeck
-  | otherwise = maxCount
+      sortedGroups =
+        sortBy (comparing (Down . length) <> comparing (rank . head)) groups
+  in
+      head sortedGroups
 
-  where
-    fullDeck = card : deck
-    maxCount = findLargestSet deck
 
 countCard :: Card -> Deck -> Int
 countCard _ [] = 0
