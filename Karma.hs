@@ -432,8 +432,6 @@ basicStrategySets = do
 -- | Runs turns until the game is finished, prints information after each turn and the winning order of players
 gameLoopWithHistory :: State GameState String
 
--- Why the discard pile was burned
-
 gameLoopWithHistory = do
 
   currentState <- get
@@ -461,9 +459,10 @@ gameLoopWithHistory = do
               cardsToPlay <- basicStrategySetsNoState
               return $ "The starting player will play: " ++ show cardsToPlay ++ "\n"
 
-          -- Advanced strategy (Not yet implemented)
-            else
-                return ""
+          -- Advanced strategy
+            else do
+                cardsToPlay <- smartStrategyNoState
+                return $ "The starting player will play: " ++ show cardsToPlay ++ "\n"
         else return ""
 
   --Finishing the game
@@ -545,14 +544,12 @@ runOneGameWithHistory = do
     mustPickupNext = False
   }
 
-  let (result, finalState) = runState (buildInitialState >> gameLoopWithHistory) initialState
+  let (result, finalState) = runState (buildInitialStateStep3 >> gameLoopWithHistory) initialState
 
   putStrLn result
 
--- | Runs one game, uses simple game loop function
+-- | Runs one game, uses simple game loop function (Step 1 initial state)
 playOneGame :: IO ()
-
---Bug: Doesnt reset wasPileBurned when using extensions
 playOneGame = do
   gen <- getStdGen
 
@@ -572,7 +569,7 @@ playOneGame = do
     mustPickupNext = False
   }
 
-  let (result, finalState) = runState (buildInitialState >> gameLoop) initialState
+  let (result, finalState) = runState (buildInitialStateStep1 >> gameLoop) initialState
 
   putStrLn result
 
@@ -603,7 +600,7 @@ playOneGameStep4 exts = do
         , mustPickupNext = False
         }
 
-  let (result, _) = runState (buildInitialState >> gameLoopWithHistory) initialState
+  let (result, _) = runState (buildInitialStateStep3 >> gameLoopWithHistory) initialState
   putStrLn result
 
 
@@ -825,18 +822,64 @@ checkFor4OAK = do
     return False
   else do
     let topCard = head topCards
-    let filteredList = filter (== topCard) topCards
+    let filteredList = filter (\c -> rank c == rank topCard) topCards
     return (length filteredList == 4)
 
 
--- | Builds an initial state used at the start of a game
-buildInitialState :: State GameState ()
+-- | Builds an initial state used by playOneGame (All players use basic strategy)
+buildInitialStateStep1 :: State GameState ()
 
-buildInitialState = do
+buildInitialStateStep1 = do
   -- For three players
-  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = [], finished = False, strategy=1}
-  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = [], finished = False, strategy=1}
+  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
+  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
+  let player3 = Player {pId = 3, pName = "Cassidy", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
+
+  -- Creating the players list
+  modify (\s -> s {players = [player1, player2, player3]})
+
+  -- Creating the deck
+  gen <- gets rng
+  let playDeck = shuffleDeck gen fullDeck
+  modify (\s -> s {drawPile = playDeck})
+
+  -- Dealing cards
+  cardsToDeal <- dealCards 3
+  distributeCards cardsToDeal
+
+  chooseStartingPlayer
+
+-- | Builds an initial state used by runOneGameWithHistory (2 players use basic strategy, 1 player uses basic sets)
+buildInitialStateStep3 :: State GameState ()
+
+buildInitialStateStep3 = do
+  -- For three players
+  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
+  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
   let player3 = Player {pId = 3, pName = "Cassidy", hand = [], faceUp = [], faceDown = [], finished = False, strategy=1}
+
+  -- Creating the players list
+  modify (\s -> s {players = [player1, player2, player3]})
+
+  -- Creating the deck
+  gen <- gets rng
+  let playDeck = shuffleDeck gen fullDeck
+  modify (\s -> s {drawPile = playDeck})
+
+  -- Dealing cards
+  cardsToDeal <- dealCards 3
+  distributeCards cardsToDeal
+
+  chooseStartingPlayer
+
+-- | Builds a state for a tournament game (1 player using each strategy)
+buildInitialStateTournament :: State GameState ()
+
+buildInitialStateTournament = do
+  -- For three players
+  let player1 = Player {pId = 1, pName = "Alice", hand = [], faceUp = [], faceDown = [], finished = False, strategy=0}
+  let player2 = Player {pId = 2, pName = "Bob", hand = [], faceUp = [], faceDown = [], finished = False, strategy=1}
+  let player3 = Player {pId = 3, pName = "Cassidy", hand = [], faceUp = [], faceDown = [], finished = False, strategy=2}
 
   -- Creating the players list
   modify (\s -> s {players = [player1, player2, player3]})
@@ -869,6 +912,7 @@ discardFaceUp player = do
 
   modify (\s -> s {discardPile = discardPile currentState ++ cardsToDiscard})
 
+-- | Finds largest set of equal cards in a list or cards
 findLargestSet :: Deck -> Deck
 findLargestSet [] = []
 findLargestSet deck =
@@ -1003,7 +1047,7 @@ topVisibleCard pile
     topCard = last pile
     restOfPile = init pile
 
-
+-- | Set the current player to the next player according to turn direction
 advanceToNextPlayer :: State GameState ()
 advanceToNextPlayer = do
   currentState <- get
@@ -1077,10 +1121,10 @@ scoreMoves [] _ = return []
 scoreMoves (move:rest) playerPile = do
   currentState <- get
   let currentPlayer = players currentState !! currentIx currentState
-      currentHand = hand currentPlayer
-      moveRank = rank (head move)
-      moveSize = length move
-      top3Card = take 3 (reverse (discardPile currentState))
+      currentHand   = hand currentPlayer
+      moveRank      = rank (head move)
+      moveSize      = length move
+      top3Card      = take 3 (reverse (discardPile currentState))
       discardPileSize = length (discardPile currentState)
 
       playingFromSize =
@@ -1088,27 +1132,69 @@ scoreMoves (move:rest) playerPile = do
         then length (hand currentPlayer)
         else length (faceUp currentPlayer)
 
+      -- Bigger sets are better
       baseScore = 10 * moveSize
 
+      -- Don't use cards that can be played on anything immediately 
       freeCardPenalty =
-        if (moveRank == R2 || moveRank == R8 || moveRank == R10) && moveSize < playingFromSize - 1
+        if (moveRank == R2 || moveRank == R8 || moveRank == R10)
+           && moveSize < playingFromSize - 1 -- Unless they clear hand
         then (-10)
         else 0
 
+      -- Don't use high cards early
       bigCardPenalty =
-        if (moveRank == RK || moveRank == RQ || moveRank == RA) && moveSize < playingFromSize - 1
+        if (moveRank == RK || moveRank == RQ || moveRank == RA)
+           && moveSize < playingFromSize - 1 -- Unless they clear hand
         then (-5)
         else 0
 
-      fOAKPossible = length top3Card == 3 && all (\card -> rank card == moveRank) top3Card && moveSize >= 1
+      -- Burning big piles is good
+      fOAKPossible =
+        length top3Card == 3 &&
+        all (\card -> rank card == moveRank) top3Card
+
       burnPileBonus =
         if moveRank == R10 || fOAKPossible
         then 10 * discardPileSize
         else 0
 
+      -- Get rid of low cards
+      lowCardBonus =
+        case moveRank of
+          R3 -> 6
+          R4 -> 5
+          R5 -> 4
+          R6 -> 3
+          _  -> 0
+
+      -- Encourages emptying piles
+      emptyPileBonus =
+        if moveSize == playingFromSize
+        then 20
+        else 0
+
+      -- Penalise breaking larger remaining sets
+      remainingSameRank =
+        length (filter (\c -> rank c == moveRank) currentHand) - moveSize
+
+      breakSetPenalty =
+        if remainingSameRank >= 2 && moveSize == 1
+        then (-6)
+        else 0
+
+      totalScore =
+        baseScore
+        + freeCardPenalty
+        + bigCardPenalty
+        + burnPileBonus
+        + lowCardBonus
+        + emptyPileBonus
+        + breakSetPenalty
+
   restScores <- scoreMoves rest playerPile
-  let totalScore = baseScore + freeCardPenalty + bigCardPenalty + burnPileBonus
-  return $ (move, totalScore) : restScores
+  return ((move, totalScore) : restScores)
+
 
 getBestMove :: [(Deck, Int)] -> Maybe Deck
 getBestMove [] = Nothing
@@ -1151,7 +1237,7 @@ runOneTournamentGame gen =
         }
 
       (_, finalState) =
-        runState (buildInitialState >> gameLoopWithHistory) initialState
+        runState (buildInitialStateTournament >> gameLoopWithHistory) initialState
   in
     finalState
 
@@ -1179,3 +1265,50 @@ countWins _ [] = 0
 countWins strat (r:rs)
   | r == Just strat = 1 + countWins strat rs
   | otherwise       = countWins strat rs
+
+-- | Returns what smartStrategy would without altering state
+smartStrategyNoState :: State GameState Deck
+
+smartStrategyNoState = do
+  currentState <- get
+  let currentPlayer = players currentState !! currentIx currentState
+  let currentHand = hand currentPlayer
+  let currentDrawPile = drawPile currentState
+  let currentDiscard = discardPile currentState
+  let currentExtensions = extensions currentState
+  let currentFaceUp = faceUp currentPlayer
+
+  let topCard = topVisibleCard (discardPile currentState)
+
+  -- If no hand cards
+  if null currentHand then
+    -- If there is no draw cards and you have no hand cards, you can play face up cards
+    if null currentDrawPile && not (null currentFaceUp) then do
+
+      -- Card(s) is/are taken from face-up cards
+      possibleMoves <- getCandidateMoves currentFaceUp
+      moveScores    <- scoreMoves possibleMoves 1 -- 1 for faceUp
+      let bestMove   = getBestMove moveScores
+
+      case getBestMove moveScores of
+        Just bestMove -> do
+          return bestMove
+        Nothing ->
+          return []
+
+    else
+      return []
+  else do
+    -- Card(s) is/are taken from hand
+    possibleMoves <- getCandidateMoves currentHand
+    moveScores    <- scoreMoves possibleMoves 0 -- 1 for hand
+    let bestMove   = getBestMove moveScores
+
+    case getBestMove moveScores of
+      Just bestMove -> do
+        return bestMove
+      Nothing ->
+        return []
+
+main :: IO ()
+main = playTournament 15 >>= print
